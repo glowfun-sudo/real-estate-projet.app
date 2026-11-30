@@ -60,11 +60,12 @@ async function fetchRetry(url, ms) {
   for (let i = 0; i < 4; i++) {
     try {
       const text = await fetchText(url, ms);
-      if (/LIMITED_NUMBER_OF_SERVICE_REQUESTS/.test(text)) throw new Error('LIMITED_NUMBER_OF_SERVICE_REQUESTS');
+      const gw = /<OpenAPI_ServiceResponse[\s\S]*?<errMsg>([^<]+)<\/errMsg>/.exec(text);
+      if (gw) throw new Error(gw[1].trim());
       return text;
     } catch (e) {
       last = e;
-      const transient = /429|LIMITED_NUMBER|abort|timeout|ECONNRESET|5\d\d/i.test(String(e && e.message || e) + (e && e.name));
+      const transient = /429|LIMITED_NUMBER|HTTP_ERROR|abort|timeout|ECONNRESET|5\d\d/i.test(String(e && e.message || e) + (e && e.name));
       if (!transient || i === 3) throw e;
       await new Promise((r) => setTimeout(r, 1000 * 2 ** i));
     }
@@ -121,6 +122,7 @@ function friendlyError(msg = '') {
   if (/SERVICE_KEY_IS_NOT_REGISTERED/.test(msg)) return '인증키에 이 API 활용신청이 안 되어 있습니다 (data.go.kr에서 활용신청 후 승인까지 최대 1~2시간)';
   if (/LIMITED_NUMBER_OF_SERVICE_REQUESTS/.test(msg)) return '공공데이터포털 호출 한도 초과 (잠시 후 자동 재시도)';
   if (/SERVICE_ACCESS_DENIED/.test(msg)) return '이 API 사용이 승인되지 않았습니다';
+  if (/HTTP_ERROR/.test(msg)) return '국토교통부 실거래가 서버 일시 장애 (HTTP_ERROR)';
   return msg;
 }
 
@@ -153,7 +155,8 @@ async function realTrades(key) {
     settled.push(...res);
   }
   const errors = settled.filter((s) => s.status === 'rejected').map((s) => friendlyError(s.reason && s.reason.message));
-  if (errors.length === settled.length) throw new Error(errors[0] || '실거래가 조회 실패');
+  if (errors.length > settled.length / 2) throw new Error(errors[0] || '실거래가 조회 실패');
+  if (!settled.some((s) => s.status === 'fulfilled' && s.value.r.length)) throw new Error('실거래가 응답에 거래가 한 건도 없음');
 
   const byGu = new Map(SEOUL_GU.map(([code, name]) => [code, { code, name, prev: [], cur: [] }]));
   settled.forEach((s) => { if (s.status === 'fulfilled') byGu.get(s.value.code)[s.value.month] = s.value.r; });
@@ -241,17 +244,25 @@ module.exports = async (req, res) => {
   const keyConfigured = Boolean(key);
   const noKey = Promise.resolve({ ok: false, error: 'NO_KEY' });
 
-  const [cy, rt, molit, mois] = await Promise.all([
+  let [cy, rt, molit, mois] = await Promise.all([
     keyConfigured ? wrap(cheongyak(key)) : noKey,
     keyConfigured ? wrap(realTrades(key)) : noKey,
     wrap(pressMolit()),
     wrap(pressMois()),
   ]);
 
+  // 국토부 서버 장애: 마지막 정상 데이터로 대신 표시
+  if (keyConfigured && !rt.ok && rt.error !== 'NO_KEY') {
+    try {
+      const snap = require('../data/public-trades-snapshot.json');
+      rt = { ...snap.realTrades, ok: true, stale: true, snapshotAt: snap.snapshotAt, staleReason: rt.error };
+    } catch (e) { /* 스냅샷 없음 */ }
+  }
+
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   // 엣지 캐시 30분 (공공데이터포털 일일 호출 한도 보호)
-  const allOk = !keyConfigured || (cy.ok && rt.ok);
-  res.setHeader('Cache-Control', allOk ? 's-maxage=1800, stale-while-revalidate=7200' : 's-maxage=60');
+  const allOk = !keyConfigured || (cy.ok && rt.ok && !rt.stale);
+  res.setHeader('Cache-Control', allOk ? 's-maxage=1800, stale-while-revalidate=7200' : (rt.stale ? 's-maxage=600' : 's-maxage=60'));
   res.status(200).send(JSON.stringify({
     updatedAt: new Date().toISOString(),
     keyConfigured,

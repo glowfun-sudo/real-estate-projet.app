@@ -47,9 +47,21 @@ const ym = (d) => `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2
 const ymLabel = (s) => `${Number(s.slice(4))}월`;
 const pct = (n, d) => (d ? Math.round((n / d) * 1000) / 10 : null);
 
+// 공공데이터포털 게이트웨이 오류: HTTP 200이어도 <OpenAPI_ServiceResponse><errMsg>…로 옴
+function gatewayError(text) {
+  const m = /<OpenAPI_ServiceResponse[\s\S]*?<errMsg>([^<]+)<\/errMsg>/.exec(text);
+  return m ? m[1].trim() : null;
+}
+
+// 국토부 서버 장애 때 보여 줄 마지막 정상 데이터 (data/trades-snapshot.json)
+function loadSnapshot() {
+  try { return require('../data/trades-snapshot.json'); } catch (e) { return null; }
+}
+
 function friendlyError(msg = '') {
   if (/SERVICE_KEY_IS_NOT_REGISTERED/.test(msg)) return '인증키에 이 API 활용신청이 안 되어 있습니다';
   if (/LIMITED_NUMBER_OF_SERVICE_REQUESTS/.test(msg)) return '공공데이터포털 호출 한도 초과 (잠시 후 다시 시도)';
+  if (/HTTP_ERROR/.test(msg)) return '국토교통부 실거래가 서버 일시 장애 (HTTP_ERROR)';
   return msg;
 }
 
@@ -70,11 +82,12 @@ async function fetchRetry(url, ms) {
   for (let i = 0; i < 4; i++) {
     try {
       const text = await fetchText(url, ms);
-      if (/LIMITED_NUMBER_OF_SERVICE_REQUESTS/.test(text)) throw new Error('LIMITED_NUMBER_OF_SERVICE_REQUESTS');
+      const gw = gatewayError(text);
+      if (gw) throw new Error(gw);
       return text;
     } catch (e) {
       last = e;
-      const transient = /429|LIMITED_NUMBER|abort|timeout|ECONNRESET|5\d\d/i.test(String(e && e.message || e) + (e && e.name));
+      const transient = /429|LIMITED_NUMBER|HTTP_ERROR|abort|timeout|ECONNRESET|5\d\d/i.test(String(e && e.message || e) + (e && e.name));
       if (!transient || i === 3) throw e;
       await new Promise((r) => setTimeout(r, 1000 * 2 ** i));
     }
@@ -112,7 +125,8 @@ async function seoulTrades(key, months) {
     const res = await Promise.allSettled(batch.map((t) => trades(key, t.code, t.m).then((rows) => ({ ...t, rows }))));
     res.forEach((r) => (r.status === 'fulfilled' ? results.push(r.value) : failed++));
   }
-  if (!results.length) throw new Error('실거래가 조회 실패');
+  if (!results.length || failed > tasks.length / 2) throw new Error(friendlyError('실거래가 조회 실패 ' + failed + '/' + tasks.length));
+  if (!results.some((r) => r.rows.length)) throw new Error('실거래가 응답에 거래가 한 건도 없음');
   return { results, failed, total: tasks.length };
 }
 
@@ -160,7 +174,7 @@ function aggregate(results, months) {
   const directShare = months.map((m) => pct(byMonth[m].filter((t) => t.direct).length, byMonth[m].length));
   const corpShare = months.map((m) => pct(byMonth[m].filter((t) => t.buyer && t.buyer !== '개인').length, byMonth[m].length));
 
-  return { ppSeries, ppChange, volume, guVolume, priceBands, regions, areaBands, directShare, corpShare, prevMonth: prev };
+  return { months, monthLabels: months.map(ymLabel), ppSeries, ppChange, volume, guVolume, priceBands, regions, areaBands, directShare, corpShare, prevMonth: prev };
 }
 
 async function cheongyakSupply(key, months) {
@@ -198,13 +212,18 @@ module.exports = async (req, res) => {
   const months = [];
   for (let i = MONTHS - 1; i >= 0; i--) months.push(ym(new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - i, 1))));
 
-  const [rt, cy] = await Promise.all([
+  let [rt, cy] = await Promise.all([
     wrap(seoulTrades(key, months).then(({ results, failed, total }) => ({ ...aggregate(results, months), failedCalls: failed, totalCalls: total }))),
     wrap(cheongyakSupply(key, months)),
   ]);
+  // 국토부 서버 장애: 마지막 정상 데이터로 대신 표시 (stale 표시)
+  if (!rt.ok) {
+    const snap = loadSnapshot();
+    if (snap) rt = { ...snap.trades, months: snap.months, monthLabels: snap.months.map(ymLabel), ok: true, stale: true, snapshotAt: snap.snapshotAt, staleReason: rt.error };
+  }
 
   // 엣지 캐시 6시간: 25개 구 × 6개월 = 150회 호출이라 자주 새로 받지 않음. 실패한 결과는 1분만 저장
-  res.setHeader('Cache-Control', rt.ok && cy.ok ? 's-maxage=21600, stale-while-revalidate=86400' : 's-maxage=60');
+  res.setHeader('Cache-Control', rt.ok && cy.ok && !rt.stale ? 's-maxage=21600, stale-while-revalidate=86400' : rt.stale ? 's-maxage=600' : 's-maxage=60');
   res.status(200).send(JSON.stringify({
     keyConfigured: true,
     updatedAt: new Date().toISOString(),
