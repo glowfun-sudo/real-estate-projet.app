@@ -65,7 +65,6 @@
             <div class="bg-white p-4 rounded-xl shadow-sm border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
                     <h2 class="text-lg font-bold text-slate-800">시장 차트 8선 <span class="ml-1 align-middle text-[11px] font-semibold px-2 py-0.5 rounded-full bg-red-50 text-red-600">실시간 공공데이터</span></h2>
-                    <p id="charts-stale" class="hidden mt-1 text-xs font-semibold text-amber-700 bg-amber-50 border border-amber-200 rounded-md px-2 py-1"></p>
                     <p id="charts-status" class="text-xs text-slate-500">국토교통부 실거래가 · 청약홈 데이터를 불러오는 중… (처음 한 번은 20~30초 걸릴 수 있습니다)</p>
                 </div>
                 <button onclick="loadCharts(true)" class="self-start sm:self-auto bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs px-3 py-1.5 rounded-lg font-medium transition">
@@ -497,14 +496,12 @@
 
             const rows = months.map((m) => byMonth[m] && byMonth[m].ok ? byMonth[m] : null);
             const okCount = rows.filter(Boolean).length;
-            const stale = rows.find((r) => r && r.stale);
             try {
                 if (!okCount) throw new Error((byMonth[months[prevIdx]] && byMonth[months[prevIdx]].error) || '전월세 실거래가를 불러오지 못했습니다');
                 const pp = rows.map((r) => r ? r.jeonsePerPyeong : null);
                 const ratio = pp.map((v, i) => (v && t && t.ok && t.ppSeries[i]) ? Math.round((v / t.ppSeries[i]) * 1000) / 10 : null);
                 const pr = rows[prevIdx] || {};
                 setCard(7, '서울 아파트 전세가율 추이',
-                    (stale ? '⚠ ' + new Date(stale.snapshotAt).toLocaleDateString('ko-KR') + ' 기준 · ' : '') +
                     L[prevIdx] + ' 전세가율 ' + (ratio[prevIdx] ?? '-') + '% · 전세 3.3㎡당 ' + manwon(pr.jeonsePerPyeong) + ' · 월세 비중 ' + (pr.wolseShare ?? '-') + '% · 점선은 ' + L[last] + ' 신고 진행 중', SRC_RENT);
                 draw(7, { type: 'bar', data: { labels: L, datasets: [
                     { type: 'line', label: '전세가율(%)', data: ratio, borderColor: COLORS.cyan, backgroundColor: COLORS.cyan, tension: 0.3, yAxisID: 'y1', spanGaps: true,
@@ -535,16 +532,9 @@
                     return;
                 }
                 renderLiveCharts(d);
-                const banner = document.getElementById('charts-stale');
-                if (d.trades && d.trades.stale) {
-                    banner.textContent = '⚠ 국토교통부 실거래가 서버가 응답하지 않아(' + ((d.trades.staleReason || '').match(/\(([^)]+)\)/) || [, '장애'])[1] + ') ' +
-                        new Date(d.trades.snapshotAt).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) +
-                        ' 마지막 정상 수신 데이터를 표시 중입니다. 서버가 복구되면 자동으로 최신 데이터로 바뀝니다. (청약홈 4번 차트는 실시간)';
-                    banner.classList.remove('hidden');
-                } else banner.classList.add('hidden');
                 const jeonseDone = loadJeonse(d, manual);
                 const t = d.trades;
-                status.textContent = '데이터 기준 ' + new Date(d.updatedAt).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) +
+                status.textContent = '데이터 기준 ' + new Date((d.trades && d.trades.snapshotAt) || d.updatedAt).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) +
                     ' · 최근 6개월(' + d.monthLabels[0] + '~' + d.monthLabels[d.monthLabels.length - 1] + ') · 6시간마다 갱신' +
                     (t && t.ok && t.failedCalls ? ' · 일부 구 조회 실패 ' + t.failedCalls + '/' + t.totalCalls + '건' : '');
                 await jeonseDone;
@@ -713,7 +703,7 @@
             const body = document.getElementById('rt-body');
             const sub = document.getElementById('rt-sub');
             if (!rt || !rt.ok) { sub.textContent = ''; body.replaceChildren(el('p', 'py-6 text-center text-xs text-slate-400', sectionError(rt))); return; }
-            sub.textContent = (rt.stale ? '⚠ 국토부 서버 장애로 ' + new Date(rt.snapshotAt).toLocaleDateString('ko-KR') + ' 기준 데이터 · ' : '') + ymLabel(rt.prevMonth) + ' ' + rt.totalPrev.toLocaleString('ko-KR') + '건 · ' + ymLabel(rt.thisMonth) + ' 신고분 ' + rt.totalCur.toLocaleString('ko-KR') + '건 (계약 후 30일 내 신고)';
+            sub.textContent = ymLabel(rt.prevMonth) + ' ' + rt.totalPrev.toLocaleString('ko-KR') + '건 · ' + ymLabel(rt.thisMonth) + ' 신고분 ' + rt.totalCur.toLocaleString('ko-KR') + '건 (계약 후 30일 내 신고)';
 
             const wrapEl = el('div', 'grid grid-cols-1 lg:grid-cols-3 gap-6');
             // 구별 표
